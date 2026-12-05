@@ -51,7 +51,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import com.docuquick.app.ui.PdfAdapter
 import com.docuquick.app.ui.RecentFilesAdapter
 import com.docuquick.app.util.FileUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -90,6 +94,8 @@ class ViewerActivity : AppCompatActivity() {
     private var tempPdfFile: File? = null
     private var pdfFileDescriptor: ParcelFileDescriptor? = null
     private var pdfRenderer: PdfRenderer? = null
+    private var pdfPageScrollListener: RecyclerView.OnScrollListener? = null
+    private var primaryLoadJob: Job? = null
 
     // Search state
     private val searchMatchIndices = mutableListOf<Int>()
@@ -115,6 +121,7 @@ class ViewerActivity : AppCompatActivity() {
     private var secondaryPdfRenderer: PdfRenderer? = null
     private var secondaryPdfFileDescriptor: ParcelFileDescriptor? = null
     private var secondaryTempPdfFile: File? = null
+    private var secondaryLoadJob: Job? = null
 
     // Split Sync Scroll State
     private var isSplitSyncScrollEnabled = false
@@ -708,7 +715,17 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun loadDocument(uri: Uri) {
+        primaryLoadJob?.cancel()
+        primaryLoadJob = null
         closePdfRenderer()
+        if (isTtsSpeaking) {
+            stopReadAloud()
+        }
+        isBionicReadingEnabled = false
+        totalDocumentPages = 1
+        currentActivePage = 1
+        binding.contentContainer.resetZoomImmediate()
+
         documentUri = uri
         val (name, size) = FileUtils.getFileMetadata(this, uri)
         documentName = name
@@ -737,7 +754,7 @@ class ViewerActivity : AppCompatActivity() {
             return
         }
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        primaryLoadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 when (documentType) {
                     DocumentType.PDF -> loadPdfDocument(uri)
@@ -756,6 +773,8 @@ class ViewerActivity : AppCompatActivity() {
                         }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (t: Throwable) {
                 withContext(Dispatchers.Main) {
                     showGenericError(t.localizedMessage ?: "File could not be parsed as a readable document.")
@@ -844,40 +863,57 @@ class ViewerActivity : AppCompatActivity() {
     // =========================================================================
     private suspend fun loadPdfDocument(uri: Uri) {
         val temp = FileUtils.copyUriToTempFile(this@ViewerActivity, uri, "pdf_", ".pdf")
-        tempPdfFile = temp
-        val pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
-        pdfFileDescriptor = pfd
+        var pfd: ParcelFileDescriptor? = null
+        var renderer: PdfRenderer? = null
         try {
-            val renderer = PdfRenderer(pfd)
-            pdfRenderer = renderer
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
+            renderer = PdfRenderer(pfd)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
 
+            val activeRenderer = renderer
+            val activePfd = pfd
             withContext(Dispatchers.Main) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                closePdfRenderer()
+                tempPdfFile = temp
+                pdfFileDescriptor = activePfd
+                pdfRenderer = activeRenderer
+
                 binding.loadingLayout.visibility = View.GONE
                 binding.epubWebView.visibility = View.GONE
                 binding.docImageView.visibility = View.GONE
                 binding.pdfRecyclerView.visibility = View.VISIBLE
 
-                val adapter = PdfAdapter(renderer, lifecycleScope)
+                val adapter = PdfAdapter(activeRenderer, lifecycleScope)
                 val layoutManager = LinearLayoutManager(this@ViewerActivity)
                 binding.pdfRecyclerView.layoutManager = layoutManager
                 binding.pdfRecyclerView.adapter = adapter
 
-                totalDocumentPages = renderer.pageCount
+                totalDocumentPages = activeRenderer.pageCount
                 val savedPage = documentUri?.let { app.prefs.getDocumentPosition(it.toString()) } ?: 1
-                currentActivePage = if (savedPage in 1..renderer.pageCount) savedPage else 1
+                currentActivePage = if (savedPage in 1..activeRenderer.pageCount) savedPage else 1
 
-                showStatusPill(getString(R.string.page_counter, currentActivePage, renderer.pageCount), 1800L)
+                showStatusPill(getString(R.string.page_counter, currentActivePage, activeRenderer.pageCount), 1800L)
 
                 if (currentActivePage > 1) {
                     binding.pdfRecyclerView.post {
-                        layoutManager.scrollToPositionWithOffset(currentActivePage - 1, 0)
+                        if (pdfRenderer === activeRenderer) {
+                            layoutManager.scrollToPositionWithOffset(currentActivePage - 1, 0)
+                        }
                     }
                     Toast.makeText(this@ViewerActivity, "Resumed at page $currentActivePage", Toast.LENGTH_SHORT).show()
                 }
 
-                binding.pdfRecyclerView.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                pdfPageScrollListener?.let { binding.pdfRecyclerView.removeOnScrollListener(it) }
+                val listener = object : RecyclerView.OnScrollListener() {
                     override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                        val totalPages = renderer.pageCount
+                        if (pdfRenderer !== activeRenderer) return
+                        val totalPages = try {
+                            activeRenderer.pageCount
+                        } catch (e: Exception) {
+                            return
+                        }
                         if (totalPages <= 0) return
 
                         val activePage = when {
@@ -918,29 +954,41 @@ class ViewerActivity : AppCompatActivity() {
                         showStatusPill(getString(R.string.page_counter, activePage, totalPages), 1500L)
                         documentUri?.let { app.prefs.saveDocumentPosition(it.toString(), activePage) }
                     }
-                })
+                }
+                pdfPageScrollListener = listener
+                binding.pdfRecyclerView.addOnScrollListener(listener)
             }
+        } catch (ce: CancellationException) {
+            try { renderer?.close() } catch (ignored: Exception) {}
+            try { pfd?.close() } catch (ignored: Exception) {}
+            try { temp.delete() } catch (ignored: Exception) {}
+            throw ce
         } catch (e: SecurityException) {
             // Password-protected PDF detected! Switch to web viewer with floating unlock bar
-            try {
-                pfd.close()
-            } catch (ignored: Exception) {}
-            pdfFileDescriptor = null
-            pdfRenderer = null
+            try { renderer?.close() } catch (ignored: Exception) {}
+            try { pfd?.close() } catch (ignored: Exception) {}
             withContext(Dispatchers.Main) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                tempPdfFile = temp
+                pdfFileDescriptor = null
+                pdfRenderer = null
                 loadWebDocument("pdf.html", "pdf", "Protected PDF")
             }
         } catch (e: Exception) {
             if (e.message?.contains("password", ignoreCase = true) == true) {
-                try {
-                    pfd.close()
-                } catch (ignored: Exception) {}
-                pdfFileDescriptor = null
-                pdfRenderer = null
+                try { renderer?.close() } catch (ignored: Exception) {}
+                try { pfd?.close() } catch (ignored: Exception) {}
                 withContext(Dispatchers.Main) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    tempPdfFile = temp
+                    pdfFileDescriptor = null
+                    pdfRenderer = null
                     loadWebDocument("pdf.html", "pdf", "Protected PDF")
                 }
             } else {
+                try { renderer?.close() } catch (ignored: Exception) {}
+                try { pfd?.close() } catch (ignored: Exception) {}
+                try { temp.delete() } catch (ignored: Exception) {}
                 throw e
             }
         }
@@ -1620,14 +1668,46 @@ class ViewerActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun closePdfRenderer() {
-        try {
-            pdfRenderer?.close()
-            pdfFileDescriptor?.close()
-            tempPdfFile?.delete()
-        } catch (e: Exception) {
-            e.printStackTrace()
+    private fun closePdfResourcesAsync(
+        recyclerView: RecyclerView,
+        renderer: PdfRenderer?,
+        pfd: ParcelFileDescriptor?,
+        tempFile: File?
+    ) {
+        (recyclerView.adapter as? PdfAdapter)?.release()
+        recyclerView.adapter = null
+
+        if (renderer != null || pfd != null || tempFile != null) {
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    if (renderer != null) {
+                        synchronized(renderer) {
+                            try { renderer.close() } catch (ignored: Exception) {}
+                        }
+                    }
+                    try { pfd?.close() } catch (ignored: Exception) {}
+                    try { tempFile?.delete() } catch (ignored: Exception) {}
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
         }
+    }
+
+    private fun closePdfRenderer() {
+        pdfPageScrollListener?.let {
+            binding.pdfRecyclerView.removeOnScrollListener(it)
+        }
+        pdfPageScrollListener = null
+
+        val r = pdfRenderer
+        val pfd = pdfFileDescriptor
+        val tmp = tempPdfFile
+        pdfRenderer = null
+        pdfFileDescriptor = null
+        tempPdfFile = null
+
+        closePdfResourcesAsync(binding.pdfRecyclerView, r, pfd, tmp)
     }
 
     // =========================================================================
@@ -1647,8 +1727,11 @@ class ViewerActivity : AppCompatActivity() {
         binding.secondaryPaneContainer.visibility = View.VISIBLE
         binding.btnSplitScreen.alpha = 0.5f
 
-        if (secondaryDocUri == null) {
+        val secUri = secondaryDocUri
+        if (secUri == null) {
             showSecondaryDocumentPicker()
+        } else if (secondaryDocType == DocumentType.PDF && secondaryPdfRenderer == null) {
+            loadSecondaryDocument(secUri)
         } else {
             binding.splitEmptyLayout.visibility = View.GONE
             binding.splitContentContainer.visibility = View.VISIBLE
@@ -1657,6 +1740,8 @@ class ViewerActivity : AppCompatActivity() {
 
     private fun closeSplitScreen() {
         isSplitScreenActive = false
+        secondaryLoadJob?.cancel()
+        secondaryLoadJob = null
         binding.splitDividerLayout.visibility = View.GONE
         binding.secondaryPaneContainer.visibility = View.GONE
         binding.btnSplitScreen.alpha = 1.0f
@@ -1686,6 +1771,12 @@ class ViewerActivity : AppCompatActivity() {
         val uri1 = documentUri
         val uri2 = secondaryDocUri
         if (uri1 != null && uri2 != null) {
+            // Preserve current primary scroll offset before swapping
+            if (binding.epubWebView.visibility == View.VISIBLE) {
+                app.prefs.saveDocumentScrollY(uri1.toString(), binding.epubWebView.scrollY)
+            } else if (binding.textScrollView.visibility == View.VISIBLE) {
+                app.prefs.saveDocumentScrollY(uri1.toString(), binding.textScrollView.scrollY)
+            }
             loadDocument(uri2)
             loadSecondaryDocument(uri1)
             Toast.makeText(this, "Panes Swapped", Toast.LENGTH_SHORT).show()
@@ -1695,7 +1786,11 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun loadSecondaryDocument(uri: Uri) {
+        secondaryLoadJob?.cancel()
+        secondaryLoadJob = null
         closeSecondaryPdfRenderer()
+        binding.splitContentContainer.resetZoomImmediate()
+
         secondaryDocUri = uri
         val (name, _) = FileUtils.getFileMetadata(this, uri)
         secondaryDocName = name
@@ -1721,13 +1816,15 @@ class ViewerActivity : AppCompatActivity() {
         binding.splitDocImageView.visibility = View.GONE
         binding.splitProgressBar.visibility = View.VISIBLE
 
-        lifecycleScope.launch(Dispatchers.IO) {
+        secondaryLoadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 when (secondaryDocType) {
                     DocumentType.PDF -> loadSecondaryPdf(uri)
                     DocumentType.IMAGE -> loadSecondaryImage(uri)
                     else -> loadSecondaryWebDoc(uri, secondaryDocType)
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     binding.splitProgressBar.visibility = View.GONE
@@ -1739,18 +1836,63 @@ class ViewerActivity : AppCompatActivity() {
 
     private suspend fun loadSecondaryPdf(uri: Uri) {
         val temp = FileUtils.copyUriToTempFile(this@ViewerActivity, uri, "split_pdf_", ".pdf")
-        secondaryTempPdfFile = temp
-        val pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
-        secondaryPdfFileDescriptor = pfd
-        val renderer = PdfRenderer(pfd)
-        secondaryPdfRenderer = renderer
+        var pfd: ParcelFileDescriptor? = null
+        var renderer: PdfRenderer? = null
+        try {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            pfd = ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_ONLY)
+            renderer = PdfRenderer(pfd)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
 
-        withContext(Dispatchers.Main) {
-            binding.splitProgressBar.visibility = View.GONE
-            binding.splitPdfRecyclerView.visibility = View.VISIBLE
-            val adapter = PdfAdapter(renderer, lifecycleScope)
-            binding.splitPdfRecyclerView.layoutManager = LinearLayoutManager(this@ViewerActivity)
-            binding.splitPdfRecyclerView.adapter = adapter
+            val activeRenderer = renderer
+            val activePfd = pfd
+            withContext(Dispatchers.Main) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                closeSecondaryPdfRenderer()
+                secondaryTempPdfFile = temp
+                secondaryPdfFileDescriptor = activePfd
+                secondaryPdfRenderer = activeRenderer
+
+                binding.splitProgressBar.visibility = View.GONE
+                binding.splitEpubWebView.visibility = View.GONE
+                binding.splitDocImageView.visibility = View.GONE
+                binding.splitPdfRecyclerView.visibility = View.VISIBLE
+                val adapter = PdfAdapter(activeRenderer, lifecycleScope)
+                binding.splitPdfRecyclerView.layoutManager = LinearLayoutManager(this@ViewerActivity)
+                binding.splitPdfRecyclerView.adapter = adapter
+            }
+        } catch (ce: CancellationException) {
+            try { renderer?.close() } catch (ignored: Exception) {}
+            try { pfd?.close() } catch (ignored: Exception) {}
+            try { temp.delete() } catch (ignored: Exception) {}
+            throw ce
+        } catch (e: SecurityException) {
+            try { renderer?.close() } catch (ignored: Exception) {}
+            try { pfd?.close() } catch (ignored: Exception) {}
+            withContext(Dispatchers.Main) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                secondaryTempPdfFile = temp
+                secondaryPdfFileDescriptor = null
+                secondaryPdfRenderer = null
+            }
+            loadSecondaryWebDoc(uri, DocumentType.PDF)
+        } catch (e: Exception) {
+            if (e.message?.contains("password", ignoreCase = true) == true) {
+                try { renderer?.close() } catch (ignored: Exception) {}
+                try { pfd?.close() } catch (ignored: Exception) {}
+                withContext(Dispatchers.Main) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    secondaryTempPdfFile = temp
+                    secondaryPdfFileDescriptor = null
+                    secondaryPdfRenderer = null
+                }
+                loadSecondaryWebDoc(uri, DocumentType.PDF)
+            } else {
+                try { renderer?.close() } catch (ignored: Exception) {}
+                try { pfd?.close() } catch (ignored: Exception) {}
+                try { temp.delete() } catch (ignored: Exception) {}
+                throw e
+            }
         }
     }
 
@@ -1760,18 +1902,25 @@ class ViewerActivity : AppCompatActivity() {
                 android.content.res.Configuration.UI_MODE_NIGHT_YES || app.prefs.themeMode in listOf(2, 3)
         val nightParam = if (isDark) "1" else "0"
         val textScaleParam = (app.prefs.textSizeScale * 100).toInt()
+        val rawExt = secondaryDocName.substringAfterLast('.', "").lowercase()
 
         val (pageHtml, ext) = when (type) {
-            DocumentType.WORD -> "docx.html" to "docx"
-            DocumentType.EXCEL -> "xlsx.html" to "xlsx"
-            DocumentType.PPT -> "pptx.html" to "pptx"
+            DocumentType.PDF -> "pdf.html" to "pdf"
+            DocumentType.WORD -> if (rawExt in listOf("doc", "dot", "odt", "ott", "fodt", "rtf")) {
+                "prose.html" to rawExt
+            } else {
+                "docx.html" to rawExt.ifEmpty { "docx" }
+            }
+            DocumentType.EXCEL -> "xlsx.html" to rawExt.ifEmpty { "xlsx" }
+            DocumentType.PPT -> "pptx.html" to rawExt.ifEmpty { "pptx" }
             DocumentType.EPUB -> "epub.html" to "epub"
-            DocumentType.MARKDOWN -> "md.html" to secondaryDocName.substringAfterLast('.', "md").lowercase()
-            DocumentType.CODE, DocumentType.TEXT -> "text.html" to secondaryDocName.substringAfterLast('.', "txt").lowercase()
-            else -> "text.html" to "txt"
+            DocumentType.MARKDOWN -> "md.html" to rawExt.ifEmpty { "md" }
+            DocumentType.CODE, DocumentType.TEXT -> "text.html" to rawExt.ifEmpty { "txt" }
+            else -> "text.html" to rawExt.ifEmpty { "txt" }
         }
 
         withContext(Dispatchers.Main) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             binding.splitProgressBar.visibility = View.GONE
             binding.splitEpubWebView.visibility = View.VISIBLE
 
@@ -1821,6 +1970,7 @@ class ViewerActivity : AppCompatActivity() {
         }
 
         withContext(Dispatchers.Main) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             binding.splitProgressBar.visibility = View.GONE
             binding.splitDocImageView.visibility = View.VISIBLE
             bitmap?.let {
@@ -1830,14 +1980,14 @@ class ViewerActivity : AppCompatActivity() {
     }
 
     private fun closeSecondaryPdfRenderer() {
-        try {
-            secondaryPdfRenderer?.close()
-            secondaryPdfRenderer = null
-            secondaryPdfFileDescriptor?.close()
-            secondaryPdfFileDescriptor = null
-            secondaryTempPdfFile?.delete()
-            secondaryTempPdfFile = null
-        } catch (ignored: Exception) {}
+        val r = secondaryPdfRenderer
+        val pfd = secondaryPdfFileDescriptor
+        val tmp = secondaryTempPdfFile
+        secondaryPdfRenderer = null
+        secondaryPdfFileDescriptor = null
+        secondaryTempPdfFile = null
+
+        closePdfResourcesAsync(binding.splitPdfRecyclerView, r, pfd, tmp)
     }
 
     private fun toggleSplitSyncScroll() {

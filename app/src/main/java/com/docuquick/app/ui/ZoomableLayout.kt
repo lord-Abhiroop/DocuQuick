@@ -179,6 +179,24 @@ class ZoomableLayout @JvmOverloads constructor(
         }
     }
 
+    fun resetZoomImmediate() {
+        scaleFactor = 1.0f
+        translationXVal = 0f
+        translationYVal = 0f
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            if (isDocumentContentView(child)) {
+                child.pivotX = 0f
+                child.pivotY = 0f
+                child.scaleX = 1.0f
+                child.scaleY = 1.0f
+                child.translationX = 0f
+                child.translationY = 0f
+            }
+        }
+        onZoomChangeListener?.invoke(1.0f)
+    }
+
     fun resetZoom() {
         if (scaleFactor == 1.0f && translationXVal == 0f && translationYVal == 0f) return
 

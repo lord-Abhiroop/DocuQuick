@@ -13,13 +13,20 @@ import com.docuquick.app.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class PdfAdapter(
     private val renderer: PdfRenderer,
-    private val scope: CoroutineScope
+    parentScope: CoroutineScope
 ) : RecyclerView.Adapter<PdfAdapter.PdfPageViewHolder>() {
+
+    @Volatile
+    private var isReleased = false
+    private val adapterJob = SupervisorJob(parentScope.coroutineContext[Job])
+    private val adapterScope = CoroutineScope(parentScope.coroutineContext + adapterJob)
 
     private val maxMemory = (Runtime.getRuntime().maxMemory() / 1024).toInt()
     private val cacheSize = maxMemory / 8 // 1/8th of available memory for cache
@@ -29,7 +36,19 @@ class PdfAdapter(
         }
     }
 
-    override fun getItemCount(): Int = renderer.pageCount
+    fun release() {
+        isReleased = true
+        adapterJob.cancel()
+        try {
+            bitmapCache.evictAll()
+        } catch (ignored: Exception) {}
+    }
+
+    override fun getItemCount(): Int = if (isReleased) 0 else try {
+        renderer.pageCount
+    } catch (e: Exception) {
+        0
+    }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PdfPageViewHolder {
         val view = LayoutInflater.from(parent.context).inflate(R.layout.item_pdf_page, parent, false)
@@ -48,9 +67,15 @@ class PdfAdapter(
     inner class PdfPageViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
         private val imgPage: ImageView = itemView.findViewById(R.id.imgPdfPage)
         private var renderJob: Job? = null
+        private var boundPosition: Int = RecyclerView.NO_POSITION
 
         fun bind(position: Int) {
             cancelRender()
+            boundPosition = position
+            if (isReleased) {
+                imgPage.setImageBitmap(null)
+                return
+            }
 
             val cached = bitmapCache.get(position)
             if (cached != null) {
@@ -60,9 +85,11 @@ class PdfAdapter(
 
             imgPage.setImageBitmap(null)
 
-            renderJob = scope.launch(Dispatchers.Default) {
+            renderJob = adapterScope.launch(Dispatchers.Default) {
                 val bitmap = renderPage(position)
+                if (!isActive || isReleased) return@launch
                 withContext(Dispatchers.Main) {
+                    if (isReleased || boundPosition != position) return@withContext
                     bitmap?.let {
                         bitmapCache.put(position, it)
                         imgPage.setImageBitmap(it)
@@ -72,13 +99,16 @@ class PdfAdapter(
         }
 
         fun cancelRender() {
+            boundPosition = RecyclerView.NO_POSITION
             renderJob?.cancel()
             renderJob = null
         }
 
         private fun renderPage(pageIndex: Int): Bitmap? {
+            if (isReleased) return null
             return try {
                 synchronized(renderer) {
+                    if (isReleased) return null
                     renderer.openPage(pageIndex).use { page ->
                         // Universal hardware-adaptive scaling for razor-sharp text on any screen
                         val metrics = itemView.context.resources.displayMetrics
